@@ -193,7 +193,18 @@ export default function LoginPage() {
   const [showRequestAccessModal, setShowRequestAccessModal] = useState(false)
 
   useEffect(() => {
-    if (localStorage.getItem('epicast_token')) navigate('/dashboard')
+    // Validate the stored token before redirecting — clears stale/expired tokens
+    const token = localStorage.getItem('epicast_token')
+    if (!token) return
+    import('../api.js').then(({ default: api }) => {
+      api.get('/dashboard/stats')
+        .then(() => navigate('/dashboard'))
+        .catch(() => {
+          // Token invalid (e.g. DB was reset) — clear it and stay on login
+          localStorage.removeItem('epicast_token')
+          localStorage.removeItem('epicast_user')
+        })
+    })
   }, [navigate])
 
   const getErrorMessage = (err, fallback) => {
@@ -225,6 +236,7 @@ export default function LoginPage() {
     }
     setLoading(true)
     try {
+      // api.login(email, password) — backend accepts username OR email in the 'email' field
       const { data } = await login(form.identifier, form.password)
       localStorage.setItem('epicast_token', data.access_token)
       localStorage.setItem('epicast_user', JSON.stringify({

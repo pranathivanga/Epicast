@@ -19,6 +19,7 @@ from auth import (
     ROLES, get_current_user, require_admin, enforce_rate_limit,
 )
 from utils import get_client_ip, get_device_fingerprint, log_activity, _now
+from email_service import send_verification_email, send_approval_email
 
 router = APIRouter(tags=["Authentication"])
 
@@ -63,6 +64,22 @@ class UpdateUserRequest(BaseModel):
     full_name: Optional[str] = None
     email: Optional[str] = None
     password: Optional[str] = None
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str
+
+
+class ApproveRequestPayload(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    role: str = "clinic_staff"
+    assigned_clinic: Optional[str] = ""
+    assigned_area: Optional[str] = ""
+
+
+class SetupPasswordRequest(BaseModel):
+    token: str
+    password: str = Field(..., min_length=6)
 
 
 ROLE_PREVIEWS = [
@@ -159,6 +176,9 @@ async def login(body: LoginRequest, request: Request, response: Response, db: Se
     )
     if not user or not verify_password(body.password, user.password):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
+
+    if hasattr(user, "status") and user.status != "active":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account is not active.")
 
     device_session = _create_device_session(user, request, db)
 
@@ -306,23 +326,54 @@ async def role_previews() -> List[dict]:
 
 @router.post("/request-demo")
 async def request_demo_access(body: RequestDemoPayload, request: Request, db: Session = Depends(get_db)):
+    # Check if this email is already registered in users
+    existing_user = db.query(User).filter(User.email == body.email.strip()).first()
+    if existing_user:
+        if existing_user.password_setup_token is not None:
+            db.delete(existing_user)
+            db.commit()
+        else:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email is already registered")
+
+    # Find if there is an existing request for this email to reuse
+    row = db.query(AccessRequest).filter(
+        AccessRequest.email == body.email.strip()
+    ).first()
+
     use_case = (body.use_case or "").strip()[:5000]
-    row = AccessRequest(
-        full_name=body.full_name.strip(),
-        email=str(body.email).strip(),
-        organization=body.organization.strip(),
-        use_case=use_case,
-        created_at=_now(),
-    )
-    db.add(row)
-    db.commit()
+
+    if row:
+        # Update existing request row
+        row.full_name = body.full_name.strip()
+        row.organization = body.organization.strip()
+        row.use_case = use_case
+        row.status = "pending_approval"
+        row.verification_token = None
+        row.verification_expires = None
+        row.created_at = _now()
+        db.commit()
+    else:
+        # Create new request row
+        row = AccessRequest(
+            full_name=body.full_name.strip(),
+            email=str(body.email).strip(),
+            organization=body.organization.strip(),
+            use_case=use_case,
+            created_at=_now(),
+            status="pending_approval",
+            verification_token=None,
+            verification_expires=None,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
 
     meta = f"email={body.email} organization={body.organization}"
     if use_case:
         meta += f" use_case={use_case[:500]}"
     log_activity("anonymous", "REQUEST_DEMO_ACCESS", db, meta=meta)
     return {
-        "message": "Your request has been recorded. A member of the EPICAST team will follow up within one business day.",
+        "message": "Your request has been submitted successfully for administrator review. Once approved, you will receive an email to verify your address and complete your account registration.",
     }
 
 
@@ -342,6 +393,8 @@ async def list_access_requests(
             "created_at": r.created_at,
             "provisioned_username": r.provisioned_username or "",
             "provisioned_at": r.provisioned_at or "",
+            "status": r.status or "pending_verification",
+            "verification_expires": r.verification_expires or "",
         }
         for r in rows
     ]
@@ -359,6 +412,7 @@ async def mark_access_request_provisioned(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Access request not found")
     row.provisioned_username = body.provisioned_username.strip()
     row.provisioned_at = _now()
+    row.status = "active"
     db.commit()
     log_activity(
         current_user["username"],
@@ -366,6 +420,180 @@ async def mark_access_request_provisioned(
         db,
     )
     return {"message": "Request marked as provisioned", "provisioned_username": row.provisioned_username}
+
+
+@router.post("/auth/verify-email")
+async def verify_email(body: VerifyEmailRequest, db: Session = Depends(get_db)):
+    if not body.token or not body.token.strip():
+        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+
+    row = db.query(AccessRequest).filter(
+        AccessRequest.verification_token == body.token
+    ).first()
+    if not row:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+
+    if row.status == "active":
+        user = db.query(User).filter(User.email == row.email).first()
+        if user and user.password_setup_token:
+            return {
+                "message": "Email verified successfully. Please configure your password to complete registration.",
+                "setup_token": user.password_setup_token
+            }
+        elif user:
+            raise HTTPException(status_code=400, detail="This account has already completed password setup. Please log in.")
+        else:
+            raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+
+    if row.status != "pending_verification":
+        raise HTTPException(status_code=400, detail="Invalid or expired verification token")
+
+    if row.verification_expires:
+        try:
+            expires = datetime.fromisoformat(row.verification_expires)
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > expires:
+                row.status = "expired"
+                db.commit()
+                raise HTTPException(status_code=400, detail="Verification link has expired. Please submit a new request.")
+        except Exception:
+            pass
+
+    # Safe check if username is already taken when the user verifies
+    username = row.provisioned_username
+    if db.query(User).filter(User.username == username).first():
+        username = f"{username}_{secrets.token_hex(2)}"
+
+    # Generate setup token
+    setup_token = secrets.token_urlsafe(32)
+    setup_expires = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+    
+    # Secure random temp password
+    temp_pwd_hash = hash_password(secrets.token_urlsafe(16))
+    
+    # Create the user in active status, ready for password setup
+    user = User(
+        username=username,
+        password=temp_pwd_hash,
+        role=row.provisioned_role or "clinic_staff",
+        assigned_clinic=row.provisioned_clinic or "",
+        assigned_area=row.provisioned_area or "",
+        full_name=row.full_name,
+        email=row.email,
+        status="active",
+        password_setup_token=setup_token,
+        password_setup_expires=setup_expires
+    )
+    db.add(user)
+
+    row.status = "active"
+    row.provisioned_username = username
+    db.commit()
+
+    log_activity("anonymous", f"EMAIL_VERIFIED: {row.email} (user {username} created)", db)
+    return {
+        "message": "Email verified successfully. Please configure your password to complete registration.",
+        "setup_token": setup_token
+    }
+
+
+@router.post("/admin/access-requests/{request_id}/approve")
+async def approve_access_request(
+    request_id: int,
+    body: ApproveRequestPayload,
+    request: Request,
+    current_user: dict = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    row = db.query(AccessRequest).filter(AccessRequest.id == request_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Access request not found")
+    if row.status != "pending_approval":
+        raise HTTPException(status_code=400, detail=f"Request is in status '{row.status}' and cannot be approved. It must be pending approval first.")
+
+    # Check username
+    if db.query(User).filter(User.username == body.username.strip()).first():
+        raise HTTPException(status_code=409, detail="Username already exists")
+
+    # Generate verification token
+    verification_token = secrets.token_urlsafe(32)
+    verification_expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+
+    # Pre-provision details on the request row
+    row.provisioned_username = body.username.strip()
+    row.provisioned_role = body.role
+    row.provisioned_clinic = body.assigned_clinic or ""
+    row.provisioned_area = body.assigned_area or ""
+    row.provisioned_at = _now()
+    row.status = "pending_verification"
+    row.verification_token = verification_token
+    row.verification_expires = verification_expires
+
+    db.commit()
+
+    # Send verification email
+    referer = request.headers.get("referer") or request.headers.get("origin")
+    frontend_url = referer.rstrip("/") if referer else "http://localhost:5173"
+    if "://" in frontend_url:
+        parts = frontend_url.split("/")
+        frontend_url = "/".join(parts[:3])
+
+    verify_url = f"{frontend_url}/verify-email?token={verification_token}"
+
+    send_verification_email(row.email, row.full_name, verify_url)
+
+    log_activity(current_user["username"], f"APPROVED ACCESS REQUEST #{request_id} (verification sent to {row.email})", db)
+    return {"message": "Access request approved. A verification email has been sent to the user."}
+
+
+@router.post("/admin/access-requests/{request_id}/reject")
+async def reject_access_request(
+    request_id: int,
+    current_user: dict = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    row = db.query(AccessRequest).filter(AccessRequest.id == request_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Access request not found")
+    if row.status in ("active", "rejected"):
+        raise HTTPException(status_code=400, detail=f"Request is already '{row.status}'")
+
+    row.status = "rejected"
+    db.commit()
+    log_activity(current_user["username"], f"REJECTED ACCESS REQUEST #{request_id}", db)
+    return {"message": "Access request rejected."}
+
+
+@router.post("/auth/setup-password")
+async def setup_password(body: SetupPasswordRequest, db: Session = Depends(get_db)):
+    if not body.token or not body.token.strip():
+        raise HTTPException(status_code=400, detail="Invalid or expired setup token")
+
+    user = db.query(User).filter(User.password_setup_token == body.token).first()
+    if not user:
+        raise HTTPException(status_code=400, detail="Invalid or expired setup token")
+
+    if user.password_setup_expires:
+        try:
+            expires = datetime.fromisoformat(user.password_setup_expires)
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > expires:
+                user.password_setup_token = None
+                user.password_setup_expires = None
+                db.commit()
+                raise HTTPException(status_code=400, detail="Password setup link has expired. Please contact the administrator.")
+        except Exception:
+            pass
+
+    user.password = hash_password(body.password)
+    user.password_setup_token = None
+    user.password_setup_expires = None
+    db.commit()
+
+    log_activity(user.username, "PASSWORD_SETUP_COMPLETE", db)
+    return {"message": "Password configured successfully. You can now log in."}
 
 
 @router.post("/auth/forgot-password")

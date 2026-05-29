@@ -7,3 +7,7 @@ build/
 *.pyc
 .DS_Store
 epicast.db
+venv/
+.agent/
+.claude/
+*.db

@@ -3,6 +3,11 @@ main.py — Epicast FastAPI entry point
 """
 
 import os
+from dotenv import load_dotenv
+
+# Load environment variables from .env
+load_dotenv()
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -15,8 +20,8 @@ from routes.report_routes    import router as report_router
 from routes.dashboard_routes import router as dashboard_router
 from routes.alert_routes     import router as alert_router
 from routes.log_routes       import router as log_router
-
-ALLOWED_ORIGINS = os.getenv("FRONTEND_ORIGINS", "http://localhost:5173,http://localhost:5176").split(",")
+from routes.weather_routes   import router as weather_router
+from routes.intel_routes     import router as intel_router
 
 app = FastAPI(
     title   = "Epicast — Hyderabad Disease Outbreak Intelligence API",
@@ -24,9 +29,10 @@ app = FastAPI(
     docs_url="/docs", redoc_url="/redoc",
 )
 
+# Allow any localhost port so Vite port-hopping never breaks CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"http://localhost:\d+",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
@@ -48,7 +54,12 @@ app.include_router(report_router)
 app.include_router(dashboard_router)
 app.include_router(alert_router)
 app.include_router(log_router)
+app.include_router(weather_router)
+app.include_router(intel_router)
 
+
+import asyncio
+from tasks import start_cleanup_task
 
 @app.on_event("startup")
 def startup():
@@ -56,32 +67,57 @@ def startup():
     _ensure_access_request_columns()
     _seed_users()
     _seed_hyderabad_data()
+    # Start periodic background cleanup of expired requests/tokens
+    asyncio.create_task(start_cleanup_task())
+    # NOTE: alerts are NOT synced at startup.
+    # Alerts are only generated when users manually submit reports via the UI.
 
 
 def _ensure_access_request_columns():
-    """SQLite: add provision columns if DB was created before those fields existed."""
     url = str(engine.url)
     if not url.startswith("sqlite"):
         return
     from sqlalchemy import text
     with engine.begin() as conn:
         try:
+            # Check access_requests table
             rows = conn.execute(text("PRAGMA table_info(access_requests)")).fetchall()
-        except Exception:
+            names = {r[1] for r in rows}
+            if "provisioned_username" not in names:
+                conn.execute(text("ALTER TABLE access_requests ADD COLUMN provisioned_username VARCHAR DEFAULT ''"))
+            if "provisioned_role" not in names:
+                conn.execute(text("ALTER TABLE access_requests ADD COLUMN provisioned_role VARCHAR DEFAULT ''"))
+            if "provisioned_clinic" not in names:
+                conn.execute(text("ALTER TABLE access_requests ADD COLUMN provisioned_clinic VARCHAR DEFAULT ''"))
+            if "provisioned_area" not in names:
+                conn.execute(text("ALTER TABLE access_requests ADD COLUMN provisioned_area VARCHAR DEFAULT ''"))
+            if "provisioned_at" not in names:
+                conn.execute(text("ALTER TABLE access_requests ADD COLUMN provisioned_at VARCHAR DEFAULT ''"))
+            if "status" not in names:
+                conn.execute(text("ALTER TABLE access_requests ADD COLUMN status VARCHAR DEFAULT 'pending_approval'"))
+            if "verification_token" not in names:
+                conn.execute(text("ALTER TABLE access_requests ADD COLUMN verification_token VARCHAR"))
+            if "verification_expires" not in names:
+                conn.execute(text("ALTER TABLE access_requests ADD COLUMN verification_expires VARCHAR"))
+
+            # Check users table
+            rows_u = conn.execute(text("PRAGMA table_info(users)")).fetchall()
+            names_u = {r[1] for r in rows_u}
+            if "status" not in names_u:
+                conn.execute(text("ALTER TABLE users ADD COLUMN status VARCHAR DEFAULT 'active'"))
+            if "password_setup_token" not in names_u:
+                conn.execute(text("ALTER TABLE users ADD COLUMN password_setup_token VARCHAR"))
+            if "password_setup_expires" not in names_u:
+                conn.execute(text("ALTER TABLE users ADD COLUMN password_setup_expires VARCHAR"))
+        except Exception as e:
+            print(f"[Epicast] Database migration error: {e}")
             return
-        names = {r[1] for r in rows}
-        if "provisioned_username" not in names:
-            conn.execute(text("ALTER TABLE access_requests ADD COLUMN provisioned_username VARCHAR DEFAULT ''"))
-        if "provisioned_at" not in names:
-            conn.execute(text("ALTER TABLE access_requests ADD COLUMN provisioned_at VARCHAR DEFAULT ''"))
 
 
 def _seed_users():
-    """Create default users for all roles if they don't exist."""
     db = SessionLocal()
     try:
         defaults = [
-            # (username, password, role, assigned_clinic, assigned_area, full_name, email)
             ("admin",       "admin123",   "admin",               "",                    "",              "System Admin",              "admin@epicast.health"),
             ("dr_aig",      "clinic123",  "clinic_staff",        "AIG Hospital",        "Gachibowli",    "Dr. AIG Staff",             "dr.aig@epicast.health"),
             ("dr_apollo",   "clinic123",  "clinic_staff",        "Apollo Hospital",     "Jubilee Hills", "Dr. Apollo Staff",          "dr.apollo@epicast.health"),
@@ -94,34 +130,52 @@ def _seed_users():
             user = db.query(User).filter(User.username == uname).first()
             if not user:
                 db.add(User(
-                    username        = uname,
-                    password        = hash_password(pwd),
-                    role            = role,
-                    assigned_clinic = clinic,
-                    assigned_area   = area,
-                    full_name       = fname,
-                    email           = email,
+                    username=uname, password=hash_password(pwd), role=role,
+                    assigned_clinic=clinic, assigned_area=area,
+                    full_name=fname, email=email, status="active"
                 ))
-            elif not user.email:  # Update existing user if email is missing
-                user.email = email
-                db.commit()
+            else:
+                updated = False
+                if not user.email:
+                    user.email = email
+                    updated = True
+                if hasattr(user, "status") and user.status != "active":
+                    user.status = "active"
+                    updated = True
+                if updated:
+                    db.commit()
         db.commit()
-        print("[Epicast] ✔ Default users seeded")
+        print("[Epicast] [OK] Default users seeded")
+    finally:
+        db.close()
+
+
+def _sync_alerts_on_startup():
+    """Re-derive all active alerts from current reports. Runs at every boot."""
+    from utils import refresh_area_alerts
+    db = SessionLocal()
+    try:
+        refresh_area_alerts(db)
+        from models import Alert
+        active = db.query(Alert).filter(Alert.status == "active").count()
+        print(f"[Epicast] [OK] Alert sync complete - {active} active alert(s) from reports")
+    except Exception as e:
+        print(f"[Epicast] [WARNING] Alert sync failed at startup: {e}")
     finally:
         db.close()
 
 
 def _seed_hyderabad_data():
     from models import Report
-    from utils import _now, refresh_area_alerts
+    from utils import _now, refresh_area_alerts, AREA_PROFILE
     from datetime import datetime, timedelta, timezone
+    import random
 
     db = SessionLocal()
     try:
         if db.query(Report).count() > 0:
             return
 
-        import random
         random.seed(42)
 
         clinics = [
@@ -173,33 +227,83 @@ def _seed_hyderabad_data():
             ("HYD-CHARM","Charminar",    "Al-Shifa Hospital",          17.3580,78.4700),
         ]
 
-        diseases = ["Dengue","Cholera","Malaria","COVID-19","Typhoid"]
+        # Primary disease per area — realistic dominant diseases
+        area_disease_map = {
+            "HYD-GACHI": ["Dengue", "Influenza"],
+            "HYD-JUBIL": ["Influenza"],
+            "HYD-BANJA": ["Dengue"],
+            "HYD-HTECH": ["Influenza", "COVID-19"],
+            "HYD-MADHA": ["Dengue", "COVID-19"],
+            "HYD-KUKAT": ["Dengue", "Cholera"],
+            "HYD-SECUN": ["Malaria", "Typhoid"],
+            "HYD-AMEER": ["Dengue", "Typhoid"],
+            "HYD-LBNGA": ["Cholera", "Dengue"],
+            "HYD-UPPAL": ["Dengue", "Malaria"],
+            "HYD-KONDA": ["Influenza"],
+            "HYD-MIYAP": ["Dengue"],
+            "HYD-BEGUM": ["COVID-19", "Influenza"],
+            "HYD-TARNA": ["Malaria", "Dengue"],
+            "HYD-CHARM": ["Cholera", "Typhoid"],
+        }
+
         now = datetime.now(timezone.utc)
 
+        # Epidemiological scenarios (cases per 100k population)
+        # → GREEN <15/100k | YELLOW 15-50/100k | RED >80/100k
+        area_scenario = {
+            # ── GREEN zones (~65%) ──────────────────────────────────────────
+            "HYD-GACHI": {"target_per_100k": 8,   "jitter": 4},
+            "HYD-JUBIL": {"target_per_100k": 5,   "jitter": 3},
+            "HYD-BANJA": {"target_per_100k": 6,   "jitter": 3},
+            "HYD-HTECH": {"target_per_100k": 9,   "jitter": 4},
+            "HYD-KONDA": {"target_per_100k": 7,   "jitter": 4},
+            "HYD-MIYAP": {"target_per_100k": 11,  "jitter": 4},
+            "HYD-BEGUM": {"target_per_100k": 13,  "jitter": 5},
+            # ── YELLOW zones (~25%) ─────────────────────────────────────────
+            "HYD-MADHA": {"target_per_100k": 22,  "jitter": 8},
+            "HYD-SECUN": {"target_per_100k": 28,  "jitter": 9},
+            "HYD-UPPAL": {"target_per_100k": 32,  "jitter": 10},
+            "HYD-TARNA": {"target_per_100k": 35,  "jitter": 10},
+            # ── RED zones (~10%) ────────────────────────────────────────────
+            "HYD-KUKAT": {"target_per_100k": 85,  "jitter": 20},
+            "HYD-AMEER": {"target_per_100k": 90,  "jitter": 18},
+            "HYD-LBNGA": {"target_per_100k": 78,  "jitter": 15},
+            "HYD-CHARM": {"target_per_100k": 120, "jitter": 25},
+        }
+
         for i, (area_id, area_name, clinic_name, lat, lon) in enumerate(clinics):
-            disease = diseases[i % len(diseases)]
+            profile      = AREA_PROFILE.get(area_id, {"population": 300_000})
+            pop          = profile["population"]
+            scenario     = area_scenario.get(area_id, {"target_per_100k": 10, "jitter": 5})
+            diseases     = area_disease_map.get(area_id, ["Dengue"])
+            disease      = diseases[i % len(diseases)]
+
+            # cases_per_clinic = (incidence_rate × population) / 3 clinics per area
+            base_cases   = max(1, int((scenario["target_per_100k"] / 100_000) * pop / 3))
+            jitter_range = max(1, int((scenario["jitter"] / 100_000) * pop / 3))
+
             for day_offset in range(0, 14, 3):
-                ts = (now - timedelta(days=day_offset)).isoformat()
-                # Realistic case counts: 50–2500 (not 20–800 which pushed density too high)
-                cases  = random.randint(50, 2500)
-                deaths = random.randint(0, max(1, cases // 80))
+                ts    = (now - timedelta(days=day_offset)).isoformat()
+                decay = 1.0 - (day_offset / 28)   # mild temporal decay
+                cases = max(1, int(
+                    (base_cases + random.randint(-jitter_range, jitter_range)) * decay
+                ))
+                # Disease-specific CFR
+                cfr    = {"Cholera": 0.008, "Dengue": 0.003, "Malaria": 0.005}.get(disease, 0.002)
+                deaths = max(0, int(cases * cfr * random.uniform(0.5, 1.5)))
                 db.add(Report(
-                    area_id      = area_id,
-                    area_name    = area_name,
-                    clinic_name  = clinic_name,
-                    latitude     = lat,
-                    longitude    = lon,
-                    disease_name = disease,
-                    case_count   = cases,
-                    death_count  = deaths,
-                    timestamp    = ts,
+                    area_id=area_id, area_name=area_name, clinic_name=clinic_name,
+                    latitude=lat, longitude=lon, disease_name=disease,
+                    case_count=cases, death_count=deaths, timestamp=ts,
                 ))
 
         db.commit()
-        refresh_area_alerts(db)
+        # NOTE: refresh_area_alerts is intentionally NOT called here.
+        # Alerts are only generated from user-submitted reports, not seed data.
 
         total = db.query(Report).count()
-        print(f"[Epicast] ✔ Hyderabad data seeded — {total} reports, {len(clinics)} clinics")
+        print(f"[Epicast] [OK] Population-calibrated data seeded - {total} reports")
+        print(f"[Epicast]   Expected distribution: ~65% GREEN | ~25% YELLOW | ~10% RED")
     finally:
         db.close()
 

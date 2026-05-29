@@ -87,6 +87,10 @@ export const getMe = () => api.get('/me')
 export const getAccessRequests = () => api.get('/admin/access-requests')
 export const markAccessRequestProvisioned = (id, provisionedUsername) =>
   api.patch(`/admin/access-requests/${id}`, { provisioned_username: provisionedUsername })
+export const verifyEmail = (token) => api.post('/auth/verify-email', { token })
+export const setupPassword = (token, password) => api.post('/auth/setup-password', { token, password })
+export const approveAccessRequest = (id, payload) => api.post(`/admin/access-requests/${id}/approve`, payload)
+export const rejectAccessRequest = (id) => api.post(`/admin/access-requests/${id}/reject`)
 
 // ── Admin: User management ────────────────────────────────────────────────────
 export const getUsers    = ()           => api.get('/admin/users')
@@ -108,8 +112,13 @@ export const getForecast        = (disease)     => api.get(`/dashboard/forecast/
 
 // ── Alerts ────────────────────────────────────────────────────────────────────
 export const acknowledgeAlert = (id) => api.post(`/alerts/${id}/acknowledge`)
+export const syncAlerts       = ()   => api.post('/alerts/sync')
 
 // ── Logs ──────────────────────────────────────────────────────────────────────
 export const getLogs = () => api.get('/logs')
+
+// ── Surveillance Observations (data-derived, from DB) ────────────────────────
+export const getObservations   = ()           => api.get('/intel/ai-insights')
+export const getResourceStress = ()           => api.get('/intel/resource-stress')
 
 export default api

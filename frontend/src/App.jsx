@@ -14,6 +14,8 @@ import LogsPage           from './pages/LogsPage.jsx'
 import UsersPage          from './pages/UsersPage.jsx'
 import AccessRequestsPage from './pages/AccessRequestsPage.jsx'
 import Layout             from './components/Layout.jsx'
+import VerifyEmailPage    from './pages/VerifyEmailPage.jsx'
+import SetupPasswordPage  from './pages/SetupPasswordPage.jsx'
 
 function ProtectedRoute({ children }) {
   const token = localStorage.getItem('epicast_token')
@@ -26,7 +28,6 @@ function AdminRoute({ children }) {
   return children
 }
 
-/** Blocks public_health_officers from submitting/modifying data pages */
 function ReporterRoute({ children }) {
   const user = JSON.parse(localStorage.getItem('epicast_user') || '{}')
   if (user.role === 'public_health_officer') return <Navigate to="/dashboard" replace />
@@ -38,6 +39,8 @@ export default function App() {
     <BrowserRouter>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/verify-email" element={<VerifyEmailPage />} />
+        <Route path="/setup-password" element={<SetupPasswordPage />} />
 
         <Route path="/" element={<ProtectedRoute><Layout /></ProtectedRoute>}>
           <Route index             element={<Navigate to="/dashboard" replace />} />

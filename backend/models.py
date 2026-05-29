@@ -21,6 +21,9 @@ class User(Base):
     mfa_enabled      = Column(Boolean, default=True)
     mfa_method       = Column(String,  default="email")
     last_login_at    = Column(String,  default="")
+    status           = Column(String,  default="active")  # active | inactive
+    password_setup_token = Column(String, nullable=True, index=True)
+    password_setup_expires = Column(String, nullable=True)
 
 
 class DeviceSession(Base):
@@ -123,4 +126,10 @@ class AccessRequest(Base):
     use_case               = Column(Text,   default="")
     created_at             = Column(String, nullable=False)
     provisioned_username   = Column(String, default="")
+    provisioned_role       = Column(String, default="")
+    provisioned_clinic     = Column(String, default="")
+    provisioned_area       = Column(String, default="")
     provisioned_at         = Column(String, default="")
+    status                 = Column(String, default="pending_approval")
+    verification_token     = Column(String, nullable=True, index=True)
+    verification_expires   = Column(String, nullable=True)

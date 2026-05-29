@@ -9,7 +9,7 @@ from typing import Optional, Iterable
 from uuid import uuid4
 
 from jose import JWTError, jwt
-from passlib.context import CryptContext
+import bcrypt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 
@@ -46,22 +46,29 @@ ROLE_PERMISSIONS = {
 }
 
 # ── Password hashing ──────────────────────────────────────────────────────────
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 def hash_password(plain: str) -> str:
-    return pwd_context.hash(plain)
+    salt = bcrypt.gensalt()
+    return bcrypt.hashpw(plain.encode('utf-8'), salt).decode('utf-8')
 
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return pwd_context.verify(plain, hashed)
+    try:
+        return bcrypt.checkpw(plain.encode('utf-8'), hashed.encode('utf-8'))
+    except Exception:
+        return False
 
 
 def hash_token(value: str) -> str:
-    return pwd_context.hash(value)
+    salt = bcrypt.gensalt()
+    return bcrypt.hashpw(value.encode('utf-8'), salt).decode('utf-8')
 
 
 def verify_token(value: str, hashed: str) -> bool:
-    return pwd_context.verify(value, hashed)
+    try:
+        return bcrypt.checkpw(value.encode('utf-8'), hashed.encode('utf-8'))
+    except Exception:
+        return False
 
 
 def create_access_token(subject: str, role: str, extra: dict = None,

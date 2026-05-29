@@ -1,34 +1,33 @@
 /**
- * StatCard.jsx — KPI summary card used on the Dashboard
+ * StatCard.jsx — KPI card, light theme matching login page
  */
 
 import React from 'react'
+import { motion } from 'framer-motion'
 
-export default function StatCard({ title, value, icon: Icon, color = 'brand', trend }) {
+export default function StatCard({ title, value, icon: Icon, color = 'default', trend }) {
   const colours = {
-    brand:   { bg: 'bg-brand-500/15',   icon: 'text-brand-400',   border: 'border-brand-500/20'   },
-    red:     { bg: 'bg-red-500/15',     icon: 'text-red-400',     border: 'border-red-500/20'     },
-    amber:   { bg: 'bg-amber-500/15',   icon: 'text-amber-400',   border: 'border-amber-500/20'   },
-    emerald: { bg: 'bg-emerald-500/15', icon: 'text-emerald-400', border: 'border-emerald-500/20' },
-    violet:  { bg: 'bg-violet-500/15',  icon: 'text-violet-400',  border: 'border-violet-500/20'  },
-    sky:     { bg: 'bg-sky-500/15',     icon: 'text-sky-400',     border: 'border-sky-500/20'     },
+    default: { bg: 'bg-gray-100',    icon: 'text-gray-500',   border: '' },
+    red:     { bg: 'bg-red-50',      icon: 'text-red-600',    border: '' },
+    amber:   { bg: 'bg-amber-50',    icon: 'text-amber-600',  border: '' },
+    green:   { bg: 'bg-green-50',    icon: 'text-green-600',  border: '' },
+    blue:    { bg: 'bg-blue-50',     icon: 'text-blue-600',   border: '' },
+    violet:  { bg: 'bg-violet-50',   icon: 'text-violet-600', border: '' },
   }
-  const c = colours[color] || colours.brand
+  const c = colours[color] || colours.default
 
   return (
-    <div className={`glass p-5 fade-in border ${c.border}`}>
-      <div className="flex items-start justify-between">
-        <div>
-          <p className="text-xs font-medium text-slate-400 uppercase tracking-wider mb-1">{title}</p>
-          <p className="text-3xl font-bold text-white">{value ?? '—'}</p>
-          {trend && (
-            <p className="text-xs text-slate-500 mt-1">{trend}</p>
-          )}
-        </div>
-        <div className={`p-3 rounded-xl ${c.bg}`}>
-          <Icon className={`w-5 h-5 ${c.icon}`} />
+    <motion.div
+      initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}
+      className="glass p-5 hover:shadow-md transition-shadow">
+      <div className="flex items-start justify-between mb-2">
+        <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">{title}</p>
+        <div className={`p-2 rounded-xl ${c.bg}`}>
+          <Icon className={`w-4 h-4 ${c.icon}`} />
         </div>
       </div>
-    </div>
+      <p className="text-3xl font-bold text-gray-900">{value ?? '—'}</p>
+      {trend && <p className="text-xs text-gray-400 mt-1">{trend}</p>}
+    </motion.div>
   )
 }
