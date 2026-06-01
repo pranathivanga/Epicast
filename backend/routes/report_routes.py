@@ -5,9 +5,9 @@ report_routes.py — Clinic-level disease reports with role-based access control
 - public_health_officer: read-only, cannot submit
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, validator
 from sqlalchemy.orm import Session
 from typing import Optional
 
@@ -21,6 +21,24 @@ router = APIRouter(tags=["Reports"])
 
 # ── Schemas ───────────────────────────────────────────────────────────────────
 
+# Maximum realistic limits per single report submission
+MAX_CASE_COUNT  = 100_000
+MAX_DEATH_COUNT = 10_000
+
+
+def _validate_report_date(v: Optional[str]) -> Optional[str]:
+    """Reject dates in the future."""
+    if not v:
+        return v
+    try:
+        parsed = datetime.fromisoformat(v).date() if "T" in v else date.fromisoformat(v)
+    except (ValueError, TypeError):
+        raise ValueError("Invalid date format. Use YYYY-MM-DD.")
+    if parsed > date.today():
+        raise ValueError("Report date cannot be in the future.")
+    return v
+
+
 class CaseReportRequest(BaseModel):
     area_id:      str
     area_name:    str
@@ -28,8 +46,18 @@ class CaseReportRequest(BaseModel):
     latitude:     float = Field(..., ge=-90,  le=90)
     longitude:    float = Field(..., ge=-180, le=180)
     disease_name: str
-    case_count:   int  = Field(0, ge=0)
+    case_count:   int  = Field(0, ge=0, le=MAX_CASE_COUNT)
     date:         Optional[str] = None
+
+    @validator("date")
+    def check_date(cls, v):
+        return _validate_report_date(v)
+
+    @validator("case_count")
+    def check_case_count(cls, v):
+        if v > MAX_CASE_COUNT:
+            raise ValueError(f"Case count cannot exceed {MAX_CASE_COUNT:,} per report.")
+        return v
 
 
 class DeathReportRequest(BaseModel):
@@ -39,8 +67,18 @@ class DeathReportRequest(BaseModel):
     latitude:     float = Field(..., ge=-90,  le=90)
     longitude:    float = Field(..., ge=-180, le=180)
     disease_name: str
-    death_count:  int  = Field(0, ge=0)
+    death_count:  int  = Field(0, ge=0, le=MAX_DEATH_COUNT)
     date:         Optional[str] = None
+
+    @validator("date")
+    def check_date(cls, v):
+        return _validate_report_date(v)
+
+    @validator("death_count")
+    def check_death_count(cls, v):
+        if v > MAX_DEATH_COUNT:
+            raise ValueError(f"Death count cannot exceed {MAX_DEATH_COUNT:,} per report.")
+        return v
 
 
 def _now_iso():
